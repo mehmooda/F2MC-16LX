@@ -10,4 +10,15 @@
  <description>Fujitsu F2MC-16LX, little endian</description>
  <compiler name="default" spec="F2MC.cspec" id="default"/>
  </language>
+ <language processor="F2MC-16LX"
+ endian="little"
+ size="24"
+ variant="MB90390"
+ version="0.1"
+ slafile="F2MC.sla"
+ processorspec="F2MC_MB90390.pspec"
+ id="F2MC:LE:24:MB90390">
+ <description>Fujitsu F2MC-16LX (MB90390 series: SFR + interrupt-vector labels), little endian</description>
+ <compiler name="default" spec="F2MC.cspec" id="default"/>
+ </language>
 </language_definitions>

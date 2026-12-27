@@ -1,6 +1,15 @@
+# F2MC-16LX SLEIGH, v0.2 changes (2026-12-27); v0.2.1: LSL sticky T fix:
+#  - stack on SSP via segment(SSB,SSP); stackpointer in cspec = SSP
+#  - all bank:offset addresses via pcodeop 'segment' (segmentop in F2MC.cspec, constresolve DTB)
+#  - MOVX = sign-extended byte, AH<-AL on A loads; @A forms use DTB:AL; @RLi+d8 signed disp
+#  - short forms C0..CF got the default bank
+#  - lsl/lsr without loops; MOVB bit,A fixed (bit <- AL != 0)
+#  - byte ops A,ear/dir/imm8 work on ALL, word ops A,earw on AL (were on 32-bit A); SUBC(W) A,ear dest = A
 define endian=little;
 define space ram type=ram_space size=3 default;
 define space register type=register_space size=2;
+
+define pcodeop segment;   # segment(bank:1, offset:2) -> addr:3 = bank<<16 | offset (segmentop in F2MC.cspec)
 
 
 define register offset=0 size=4 [ A ];
@@ -128,21 +137,17 @@ define token Addr24 ( 24 )
   aaddr24 = (0,23);
 
 dir: bover:DPR:adir is adir & DPR & bover {
-  local tmp:3 = 0;
-  tmp[0,8] = adir;
-  tmp[8,8] = DPR;
-  tmp[16,8] = bover;
+  local off:2 = (zext(DPR) << 8) | adir;
+  local tmp:3 = segment(bover, off);
   export tmp;
 }
 pcaddr16: addr is aaddr16 [addr = inst_start & 0xff0000 | aaddr16;] {export *[ram]:4 addr;}
 addr16: bover:aaddr16 is aaddr16 & override=1 & bover {
-  local tmp:3 = aaddr16;
-  tmp[16,8] = bover;
+  local tmp:3 = segment(bover, aaddr16:2);
   export tmp;
 }
 addr16: aaddr16 is aaddr16 & override=0 {
-  local tmp:3 = aaddr16;
-  tmp[16,8] = DTB;
+  local tmp:3 = segment(DTB, aaddr16:2);
   export tmp;
 }
 addr24: aaddr24 is aaddr24 {export *[ram]:4 aaddr24;}
@@ -302,31 +307,24 @@ macro xor(op1, op2) {
 }
 
 macro lsl(op1, count) {
-  local i = count;
-  $(T) = 0;
-<cycle>
-  if (i == 0:1) goto <end>;
-  $(C) = op1 s< 0;
-  $(T) = $(T) | $(C);
-  op1 = op1 << 1;
-  i = i - 1:1;
-  goto <cycle>;
-<end>
+  # v0.2: no loop, so the decompiler sees a plain shift
+  local c:1 = count;
+  local t = op1 << (c - 1);
+  $(C) = (c != 0) && (t s< 0);
+  # v0.2.1: sticky T restored without a loop (any of the c shifted-out top bits was 1)
+  $(T) = (c != 0) && (op1 != ((op1 << c) >> c));
+  op1 = op1 << c;
   nset(op1);
   zset(op1);
 }
 
 macro lsr(op1, count) {
-  local i = count;
-  $(T) = 0;
-<cycle>
-  if (i == 0:1) goto <end>;
-  $(C) = (op1 & 1) != 0;
-  $(T) = $(T) | $(C);
-  op1 = op1 >> 1;
-  i = i - 1:1;
-  goto <cycle>;
-<end>
+  # v0.2: no loop; T = sticky (any 1 shifted out before the last bit)
+  local c:1 = count;
+  local t = op1 >> (c - 1);
+  $(C) = (c != 0) && ((t & 1) != 0);
+  $(T) = (c > 1) && ((op1 & ((1 << (c - 1)) - 1)) != 0);
+  op1 = op1 >> c;
   nset(op1);
   zset(op1);
 }
@@ -375,35 +373,41 @@ macro mulw(op1, op2) {
 }
 
 macro push1(val) {
-  SS = SS-1;
-  *:1 SS = val;
+  SSP = SSP-1;
+  local sa:3 = segment(SSB, SSP);
+  *:1 sa = val;
 }
 
 macro push2(val) {
-  SS = SS-2;
-  *:2 SS = val;
+  SSP = SSP-2;
+  local sa:3 = segment(SSB, SSP);
+  *:2 sa = val;
 }
 
 macro push4(val) {
-  SS = SS-4;
-  *:4 SS = val;
+  SSP = SSP-4;
+  local sa:3 = segment(SSB, SSP);
+  *:4 sa = val;
 }
 
 macro pop1(addr) {
-  local tmp:1 = *:1 SS:3;
-  SS = SS+1;
+  local sa:3 = segment(SSB, SSP);
+  local tmp:1 = *:1 sa;
+  SSP = SSP+1;
   addr=tmp;
 }
 
 macro pop2(addr) {
-  local tmp:2 = *:2 SS:3;
-  SS = SS+2;
+  local sa:3 = segment(SSB, SSP);
+  local tmp:2 = *:2 sa;
+  SSP = SSP+2;
   addr=tmp;
 }
 
 macro pop4(addr) {
-  local tmp:4 = *:4 SS:3;
-  SS = SS+4;
+  local sa:3 = segment(SSB, SSP);
+  local tmp:4 = *:4 sa;
+  SSP = SSP+4;
   addr=tmp;
 }
 
@@ -425,11 +429,11 @@ macro pop4(addr) {
 :SPB is opcode=0x07 [override=1; base=3; globalset(inst_next,override); globalset(inst_next,base);] {}
 :LINK imm8 is opcode=0x08; imm8 {
   push2(RW3);
-  RW3=SS:2;
-  SS=SS-imm8;
+  RW3=SSP;
+  SSP=SSP-imm8;
 }
 :UNLINK	is opcode=0x09 {
-  SS[0,16] = RW3;
+  SSP = RW3;
   pop2(RW3);
 }
 :MOV "RP", imm8 is opcode=0x0A; imm8 & (rpval < 0x20) {
@@ -452,7 +456,7 @@ macro pop4(addr) {
   $(C) = car;
 }
 :JCTX	@A is opcode=0x13 & A {
-  local tmp:3 = 0x10000:3 * zext(DTB) | zext(AL);
+  local tmp:3 = segment(DTB, AL);
   PS = *:2 tmp;
   tmp = tmp + 2;
   PC = *:2 tmp;
@@ -485,7 +489,7 @@ macro pop4(addr) {
   ALH=tmp;
 }
 :ADD SSP, imm8 is opcode=0x17 & SSP; imm8 {
-  SS=SS+imm8;
+  SSP=SSP+sext(imm8:1);
 }
 :ADDL A, imm32 is opcode=0x18 & A; imm32 { add(A, imm32); }
 :SUBL A, imm32	is opcode=0x19 & A; imm32 { sub(A, imm32); }
@@ -510,11 +514,11 @@ macro pop4(addr) {
   AH=tmp;
 }
 :ADD SSP, imm16	is opcode=0x1F & SSP; imm16 {
-  SS=SS+imm16;
+  SSP=SSP+imm16;
 }
 
-:ADD A, dir	is opcode=0x20 & A; dir { add(A, zext(*:1 dir)); }
-:SUB A, dir	is opcode=0x21 & A; dir { sub(A, zext(*:1 dir)); }
+:ADD A, dir	is opcode=0x20 & A; dir { add(ALL, *:1 dir); }
+:SUB A, dir	is opcode=0x21 & A; dir { sub(ALL, *:1 dir); }
 :ADDC A	is opcode=0x22 & A { addc(AL, AH); }
 :CMP A	is opcode=0x23 & A { cmp(AL, AH); }
 
@@ -551,7 +555,8 @@ macro pop4(addr) {
 :CMPW A	is opcode=0x2B & A {
   $(V) = sborrow(AL, AH);
   $(C) = carry(AL, -AH);
-  local tmp = AH - AL - zext($(C));
+  # v0.2.2: CMPW A is a plain compare - removed stray "- C" (corrupted Z/N)
+  local tmp = AH - AL;
   zset(tmp);
   nset(tmp);
 }
@@ -560,8 +565,8 @@ macro pop4(addr) {
 :XORW A	is opcode=0x2E & A { xor(AL, AH); }
 :MULUW A is opcode=0x2F & A { A = zext(AH) * zext(AL); }
 
-:ADD A, imm8	is opcode=0x30 & A; imm8 { add(A, imm8:4); }
-:SUB A, imm8	is opcode=0x31 & A; imm8 { sub(A, imm8:4); }
+:ADD A, imm8	is opcode=0x30 & A; imm8 { add(ALL, imm8:1); }
+:SUB A, imm8	is opcode=0x31 & A; imm8 { sub(ALL, imm8:1); }
 :SUBC A	is opcode=0x32 & A {
   $(V) = sborrow(AL, AH - zext($(C)));
   $(C) = carry(AL, -AH - zext($(C)));
@@ -834,9 +839,10 @@ a6caddr: addr16 is opcode6caddr=3; addr16 { export addr16; }
   nset(ALL);
 }
 :MOVB a6caddr":"opcode6c3, A is opcode=0x6C; (opcode6c1=1 & opcode6c3) ... & a6caddr & A{
+  # v0.2: old code shifted a 1-bit value (always 0); bit <- (AL != 0)
   local tmp:1 = *:1 a6caddr;
-  tmp = tmp & ~(~ALL[0,1] << opcode6c3);
-  tmp = tmp | (ALL[0,1] << opcode6c3);
+  local b:1 = zext(ALL != 0);
+  tmp = (tmp & ~(1:1 << opcode6c3)) | (b << opcode6c3);
   *:1 a6caddr = tmp;
   zset(tmp);
   nset(tmp);
@@ -876,10 +882,8 @@ a6caddr: addr16 is opcode6caddr=3; addr16 { export addr16; }
   <loop>
   if (RW0==0) goto <end>;
   RW0=RW0-1;
-  local dst:3 = zext(AH);
-  local src:3 = zext(AL);
-  dst[16,8] = reg6e1;
-  src[16,8] = reg6e2;
+  local dst:3 = segment(reg6e1, AH);
+  local src:3 = segment(reg6e2, AL);
   *:1 dst = *:1 src;
   AH=AH+1;
   AL=AL+1;
@@ -890,10 +894,8 @@ a6caddr: addr16 is opcode6caddr=3; addr16 { export addr16; }
   <loop>
   if (RW0==0) goto <end>;
   RW0=RW0-1;
-  local dst:3 = zext(AH);
-  local src:3 = zext(AL);
-  dst[16,8] = reg6e1;
-  src[16,8] = reg6e2;
+  local dst:3 = segment(reg6e1, AH);
+  local src:3 = segment(reg6e2, AL);
   *:1 dst = *:1 src;
   AH=AH-1;
   AL=AL-1;
@@ -905,10 +907,8 @@ a6caddr: addr16 is opcode6caddr=3; addr16 { export addr16; }
   <loop>
   if (RW0==0) goto <end>;
   RW0=RW0-1;
-  local dst:3 = zext(AH);
-  local src:3 = zext(AL);
-  dst[16,8] = reg6e1;
-  src[16,8] = reg6e2;
+  local dst:3 = segment(reg6e1, AH);
+  local src:3 = segment(reg6e2, AL);
   *:2 dst = *:2 src;
   AH=AH+2;
   AL=AL+2;
@@ -919,10 +919,8 @@ a6caddr: addr16 is opcode6caddr=3; addr16 { export addr16; }
   <loop>
   if (RW0==0) goto <end>;
   RW0=RW0-1;
-  local dst:3 = zext(AH);
-  local src:3 = zext(AL);
-  dst[16,8] = reg6e1;
-  src[16,8] = reg6e2;
+  local dst:3 = segment(reg6e1, AH);
+  local src:3 = segment(reg6e2, AL);
   *:2 dst = *:2 src;
   AH=AH-2;
   AL=AL-2;
@@ -931,12 +929,11 @@ a6caddr: addr16 is opcode6caddr=3; addr16 { export addr16; }
 }
 :SCEQI reg6e2 is opcode=0x6E; opcode6e=8 & reg6e1=0 & reg6e2 {}
 :SCEQD reg6e2 is opcode=0x6E; opcode6e=9 & reg6e1=0 & reg6e2 {}
-:SCEQI reg6e2 is opcode=0x6E; opcode6e=10 & reg6e1=0 & reg6e2 {}
-:SCEQD reg6e2 is opcode=0x6E; opcode6e=11 & reg6e1=0 & reg6e2 {}
+:SCWEQI reg6e2 is opcode=0x6E; opcode6e=10 & reg6e1=0 & reg6e2 {} # v0.2.5: Table C-3 col A0 = SCWEQI (scan word), not SCEQI
+:SCWEQD reg6e2 is opcode=0x6E; opcode6e=11 & reg6e1=0 & reg6e2 {} # v0.2.5: Table C-3 col B0 = SCWEQD (scan word), not SCEQD
 :FILSI reg6e2 is opcode=0x6E; opcode6e=12 & reg6e1=0 & reg6e2 {
 #TODO HANDLEOVERFLOW?
-  local dst:3 = zext(AH);
-  dst[16,8] = reg6e2;
+  local dst:3 = segment(reg6e2, AH);
   <loop>
   if (RW0==0) goto <end>;
   RW0=RW0-1;
@@ -947,8 +944,7 @@ a6caddr: addr16 is opcode6caddr=3; addr16 { export addr16; }
   <end>
 }
 :FILSWI reg6e2 is opcode=0x6E; opcode6e=14 & reg6e1=0 & reg6e2 {
-  local dst:3 = zext(AH);
-  dst[16,8] = reg6e2;
+  local dst:3 = segment(reg6e2, AH);
   <loop>
   if (RW0==0) goto <end>;
   RW0=RW0-1;
@@ -966,9 +962,10 @@ a6caddr: addr16 is opcode6caddr=3; addr16 { export addr16; }
   ALL=zext(reg6fbrg0);
 }
 :MOV A, "@A" is opcode=0x6F; opcode2=0x05 & A {
-  A = *:4 A:3;
-  zset(A);
-  nset(A);
+  local tmp:3 = segment(DTB, AL);
+  AL = zext(*:1 tmp);
+  zset(AL);
+  nset(AL);
 }
 :MOV A, PCB is opcode=0x6F; opcode2=0x06 & A & PCB  {
   ALL = PCB;
@@ -978,7 +975,8 @@ a6caddr: addr16 is opcode6caddr=3; addr16 { export addr16; }
 :ROLC A is opcode=0x6F; (opcode2=0x07 | opcode2=0x17) & A { rolc(AL, 1, 2); }
 :LSLW A, R0 is opcode=0x6F; opcode2=0x0C & A & R0 { lsl(AL, R0); }
 :MOVW A, "@A" is opcode=0x6F; opcode2=0x0D & A {
-  AL = *:2 A:3;
+  local tmp:3 = segment(DTB, AL);
+  AL = *:2 tmp;
   zset(AL);
   nset(AL);
 }
@@ -990,18 +988,20 @@ a6caddr: addr16 is opcode6caddr=3; addr16 { export addr16; }
   reg6fbrg0=ALL;
 }
 :MOV @AL, AH is opcode=0x6F; opcode2=0x15 & AL & AH {
-  *:2 A:3 = AH;
+  local tmp:3 = segment(DTB, AL);
+  *:1 tmp = AH:1;
   nset(AH);
   zset(AH);
 }
 :MOVX A, "@A" is opcode=0x6F; opcode2=0x16 & A {
-  AL = sext(*:1 A:3);
+  local tmp:3 = segment(DTB, AL);
+  AL = sext(*:1 tmp);
   nset(ALL);
   zset(ALL);
 }
 :LSLL A, R0 is opcode=0x6F; opcode2=0x1C & A & R0 { lsl(A, R0); }
 :MOVW @AL, AH is opcode=0x6F; opcode2=0x1D & AL & AH {
-  local tmp:3 = zext(AL);
+  local tmp:3 = segment(DTB, AL);
   *:2 tmp = AH;
   nset(AH);
   zset(AH);
@@ -1009,8 +1009,9 @@ a6caddr: addr16 is opcode6caddr=3; addr16 { export addr16; }
 :ASRL A, R0 is opcode=0x6F; opcode2=0x1E & A & R0 { asr(A, R0); }
 :LSRL A, R0 is opcode=0x6F; opcode2=0x1F & A & R0 { lsr(A, R0); }
 :MOVX A, @reg6f+d8 is opcode=0x6F; opcode6fh=2 & opcode6fb0=0 & opcode6fb3=0 & reg6f & A; d8 {
-  local tmp:3 = reg6f:3 + zext(d8:1);
-  ALL = sext(*:1 tmp);
+  local tmp:3 = reg6f:3 + sext(d8:1);
+  AH = AL;
+  AL = sext(*:1 tmp);
   nset(ALL);
   zset(ALL);
 }
@@ -1029,33 +1030,37 @@ a6caddr: addr16 is opcode6caddr=3; addr16 { export addr16; }
 :ASR A, R0 is opcode=0x6F; opcode2=0x2E	& A & R0 { asr(ALL, R0); }
 :LSR A, R0 is opcode=0x6F; opcode2=0x2F	& A & R0 { lsr(ALL, R0); }
 :MOV @reg6f+d8, A is opcode=0x6F; opcode6fh=3 & opcode6fb0=0 & opcode6fb3=0 & reg6f & A; d8 {
-  local tmp:3 = reg6f:3 + zext(d8:1);
+  local tmp:3 = reg6f:3 + sext(d8:1);
   *:1 tmp = A:1;
   nset(ALL);
   zset(ALL);
 }
 :MOV A, @reg6f+d8 is opcode=0x6F; opcode6fh=4 & opcode6fb0=0 & opcode6fb3=0 & reg6f & A; d8 {
-  local tmp:3 = reg6f:3 + zext(d8:1);
-  ALL = *:1 tmp;
+  local tmp:3 = reg6f:3 + sext(d8:1);
+  AH = AL;
+  AL = zext(*:1 tmp);
   nset(ALL);
   zset(ALL);
 }
 :MOVW @reg6f+d8, A is opcode=0x6F; opcode6fh=3 & opcode6fb0=0 & opcode6fb3=1 & reg6f & A; d8 {
-  local tmp:3 = reg6f:3 + zext(d8:1);
+  local tmp:3 = reg6f:3 + sext(d8:1);
   *:2 tmp = A:2;
   nset(AL);
   zset(AL);
 }
 :MOVW A, @reg6f+d8 is opcode=0x6F; opcode6fh=4 & opcode6fb0=0 & opcode6fb3=1 & reg6f & A; d8 {
-  local tmp:3 = reg6f:3 + zext(d8:1);
+  local tmp:3 = reg6f:3 + sext(d8:1);
+  AH = AL;
   AL = *:2 tmp;
   nset(AL);
   zset(AL);
 }
-:MUL A is opcode=0x6F; opcode2=0x78 & A { AL = zext(AH:1) * zext(AL:1); }
-:MULW A is opcode=0x6F; opcode2=0x79 & A { A = zext(AH) * zext(AL); }
-:DIV A is opcode=0x6F; opcode2=0x7A & A {
-  local quotient = AH s/ AL;
+# v0.2.4: Table C-4 (2-byte map, 1st byte 6F) places MUL/MULW/DIVU at 0x68/0x69/0x6A; col 0x70 is reserved.
+# MUL/MULW are the SIGNED multiply (unsigned MULU/MULUW are 1-byte 0x27/0x2F). No signed byte-DIV exists; 0x6A=DIVU, twin of 1-byte DIVU(0x26).
+:MUL A is opcode=0x6F; opcode2=0x68 & A { AL = sext(AH:1) * sext(AL:1); }
+:MULW A is opcode=0x6F; opcode2=0x69 & A { A = sext(AH) * sext(AL); }
+:DIVU A is opcode=0x6F; opcode2=0x6A & A {
+  local quotient = AH / AL;
   local remainder = AH % AL;
   AL = quotient;
   AH = remainder;
@@ -1099,28 +1104,25 @@ defbankr1: space1rw is override=0 & space1rw { export space1rw; }
 defbankr1: bover is override=1 & bover { export bover; }
 
 
-v70var: @defbank4:reg70wl2 is opcode70b34=1 & opcode70b2=0 & reg70wl2 & override=0 & defbank4 {
+# v0.2.2: dropped stray 'override=0' so @RWi decodes under a bank-override prefix
+v70var: @defbank4:reg70wl2 is opcode70b34=1 & opcode70b2=0 & reg70wl2 & defbank4 {
   build defbank4;
-  local tmp:3 = 0x10000:3 * zext(defbank4) | zext(reg70wl2);
+  local tmp:3 = segment(defbank4, reg70wl2);
   export tmp;
 }
-v70var: @defbank4:reg70wl2+1 is opcode70b34=1 & opcode70b2=1 & reg70wl2 & defbank4 {
-  build defbank4;
-  local tmp:3 = 0x10000:3 * zext(defbank4) | zext(reg70wl2 + 1);
-  export tmp;
-}
+# v0.2.3: @RWj+ post-increment moved to ear/earw/earl wrappers (size-aware); see below
 v70var: @defbank4:reg70w+d8 is opcode70b34=2 & reg70w & defbank4 ; d8 {
   build defbank4;
-  local tmp:3 = 0x10000:3 * zext(defbank4) | zext(reg70w + d8);
+  local tmp:3 = segment(defbank4, reg70w + d8);
   export tmp;
 }
 v70var: @space4:reg70wl2+d16 is opcode70b34=3 & opcode70b2=0 & reg70wl2 & space4 ; d16 {
-  local tmp:3 = 0x10000:3 * zext(space4) | zext(reg70wl2 + d16);
+  local tmp:3 = segment(space4, reg70wl2 + d16);
   export tmp;
 }
 v70var: @defbank2:reg70wl1+RW7 is opcode70b34=3 & opcode70b2=1 & opcode70b1=0 & reg70wl1 & defbank2 & RW7 {
   build defbank2;
-  local tmp:3 = 0x10000:3 * zext(defbank2) | zext(reg70wl1 + RW7);
+  local tmp:3 = segment(defbank2, reg70wl1 + RW7);
   export tmp;
 }
 v70var: reloc is opcode70b34=3 & opcode70b2=1 & opcode70b1=1 & opcode70b0=0; d16 [reloc = inst_start + d16;] {
@@ -1137,6 +1139,26 @@ earw: reg70w is opcode70b34=0 & reg70w { export reg70w; }
 earw: v70var is opcode70b34!=0 ... & v70var { export *[ram]:2 v70var; }
 earl: reg70l is opcode70b34=0 & reg70l { export reg70l; }
 earl: v70var is opcode70b34!=0 ... & v70var { export *[ram]:4 v70var; }
+
+# v0.2.3a: @RWj+ post-increment (ea 0x0C-0x0F): addr = RWj, then RWj += size (1/2/4). No ellipsis: fixed size (ea byte only), mirrors @RWi.
+ear:  @defbank4:reg70wl2+ is opcode70b34=1 & opcode70b2=1 & reg70wl2 & defbank4 {
+  build defbank4;
+  local ad:3 = segment(defbank4, reg70wl2);
+  reg70wl2 = reg70wl2 + 1;
+  export *[ram]:1 ad;
+}
+earw: @defbank4:reg70wl2+ is opcode70b34=1 & opcode70b2=1 & reg70wl2 & defbank4 {
+  build defbank4;
+  local ad:3 = segment(defbank4, reg70wl2);
+  reg70wl2 = reg70wl2 + 2;
+  export *[ram]:2 ad;
+}
+earl: @defbank4:reg70wl2+ is opcode70b34=1 & opcode70b2=1 & reg70wl2 & defbank4 {
+  build defbank4;
+  local ad:3 = segment(defbank4, reg70wl2);
+  reg70wl2 = reg70wl2 + 4;
+  export *[ram]:4 ad;
+}
 
 
 :ADDL A, earl is opcode=0x70; A & opcode70h3=0 ... & earl { add(A, earl); }
@@ -1218,7 +1240,8 @@ earl: v70var is opcode70b34!=0 ... & v70var { export *[ram]:4 v70var; }
   nset(ALL);
 }
 :MOVX A, ear is opcode=0x72; opcode70h3=6 ... & ear & A {
-  ALL = ear;
+  AH = AL;
+  AL = sext(ear);
   zset(ALL);
   nset(ALL);
 }
@@ -1276,40 +1299,40 @@ earl: v70var is opcode70b34!=0 ... & v70var { export *[ram]:4 v70var; }
   earw = tmp;
 }
 ## 74
-:ADD A, ear is opcode=0x74; opcode70h3=0 ... & ear & A { add(A, zext(ear)); }
-:SUB A, ear is opcode=0x74; opcode70h3=1 ... & ear & A { sub(A, zext(ear)); }
-:ADDC A, ear is opcode=0x74; opcode70h3=2 ... & ear & A { addc(A, zext(ear)); }
-:CMP A, ear is opcode=0x74; opcode70h3=3 ... & ear & A { cmp(A, zext(ear)); }
-:AND A, ear is opcode=0x74; opcode70h3=4 ... & ear & A { and(A, zext(ear)); }
-:OR A, ear is opcode=0x74; opcode70h3=5 ... & ear & A { or(A, zext(ear)); }
-:XOR A, ear is opcode=0x74; opcode70h3=6 ... & ear & A { xor(A, zext(ear)); }
+:ADD A, ear is opcode=0x74; opcode70h3=0 ... & ear & A { add(ALL, ear); }
+:SUB A, ear is opcode=0x74; opcode70h3=1 ... & ear & A { sub(ALL, ear); }
+:ADDC A, ear is opcode=0x74; opcode70h3=2 ... & ear & A { addc(ALL, ear); }
+:CMP A, ear is opcode=0x74; opcode70h3=3 ... & ear & A { cmp(ALL, ear); }
+:AND A, ear is opcode=0x74; opcode70h3=4 ... & ear & A { and(ALL, ear); }
+:OR A, ear is opcode=0x74; opcode70h3=5 ... & ear & A { or(ALL, ear); }
+:XOR A, ear is opcode=0x74; opcode70h3=6 ... & ear & A { xor(ALL, ear); }
 :DBNZ ear, rel is opcode=0x74; opcode70h3=7 ... & ear; rel {
   if (ear!=0:1) goto rel;
 }
 ## 75
 :ADD ear, A is opcode=0x75; opcode70h3=0 ... & ear & A { add(ear, ALL); }
 :SUB ear, A is opcode=0x75; opcode70h3=1 ... & ear & A { sub(ear, ALL); }
-:SUBC A, ear is opcode=0x75; opcode70h3=2 ... & ear & A { subc(ear, ALL); }
+:SUBC A, ear is opcode=0x75; opcode70h3=2 ... & ear & A { subc(ALL, ear); }
 :NEG ear is opcode=0x75; opcode70h3=3 ... & ear { neg(ear); }
 :AND ear, A is opcode=0x75; opcode70h3=4 ... & ear & A { and(ear, ALL); }
 :OR ear, A is opcode=0x75; opcode70h3=5 ... & ear & A { or(ear, ALL); }
 :XOR ear, A is opcode=0x75; opcode70h3=6 ... & ear & A { xor(ear, ALL); }
 :NOT ear is opcode=0x75; opcode70h3=7 ... & ear { not(ear); }
 ## 76
-:ADDW A, earw is opcode=0x76; opcode70h3=0 ... & earw & A { add(A, zext(earw)); }
-:SUBW A, earw is opcode=0x76; opcode70h3=1 ... & earw & A { sub(A, zext(earw)); }
-:ADDCW A, earw is opcode=0x76; opcode70h3=2 ... & earw & A { addc(A, zext(earw)); }
-:CMPW A, earw is opcode=0x76; opcode70h3=3 ... & earw & A { cmp(A, zext(earw)); }
-:ANDW A, earw is opcode=0x76; opcode70h3=4 ... & earw & A { and(A, zext(earw)); }
-:ORW A, earw is opcode=0x76; opcode70h3=5 ... & earw & A { or(A, zext(earw)); }
-:XORW A, earw is opcode=0x76; opcode70h3=6 ... & earw & A { xor(A, zext(earw)); }
+:ADDW A, earw is opcode=0x76; opcode70h3=0 ... & earw & A { add(AL, earw); }
+:SUBW A, earw is opcode=0x76; opcode70h3=1 ... & earw & A { sub(AL, earw); }
+:ADDCW A, earw is opcode=0x76; opcode70h3=2 ... & earw & A { addc(AL, earw); }
+:CMPW A, earw is opcode=0x76; opcode70h3=3 ... & earw & A { cmp(AL, earw); }
+:ANDW A, earw is opcode=0x76; opcode70h3=4 ... & earw & A { and(AL, earw); }
+:ORW A, earw is opcode=0x76; opcode70h3=5 ... & earw & A { or(AL, earw); }
+:XORW A, earw is opcode=0x76; opcode70h3=6 ... & earw & A { xor(AL, earw); }
 :DWBNZ earw, rel is opcode=0x76; opcode70h3=7 ... & earw; rel {
   if (earw!=0:2) goto rel;
 }
 ## 77
 :ADDW earw, A is opcode=0x77; opcode70h3=0 ... & earw & A { add(earw, AL); }
 :SUBW earw, A is opcode=0x77; opcode70h3=1 ... & earw & A { sub(earw, AL); }
-:SUBCW A, earw is opcode=0x77; opcode70h3=2 ... & earw & A { subc(earw, AL); }
+:SUBCW A, earw is opcode=0x77; opcode70h3=2 ... & earw & A { subc(AL, earw); }
 :NEGW earw is opcode=0x77; opcode70h3=3 ... & earw { neg(earw); }
 :ANDW earw, A is opcode=0x77; opcode70h3=4 ... & earw & A { and(earw, AL); }
 :ORW earw, A is opcode=0x77; opcode70h3=5 ... & earw & A { or(earw, AL); }
@@ -1317,15 +1340,38 @@ earl: v70var is opcode70b34!=0 ... & v70var { export *[ram]:4 v70var; }
 :NOTW earw is opcode=0x77; opcode70h3=7 ... & earw { not(earw); }
 ## 0x78
 
-u: "U" A, ear is A & opcode70h2=0 ... & ear { export &:2 ear; }
-uw: "UW" A, earw is A & opcode70h2=1 ... & earw { export earw; }
-u: " " A, ear is A & opcode70h2=2 ... & ear { export &:2 ear; }
-uw: "W" A, earw is A & opcode70h2=3 ... & earw { export earw; }
-
-:MUL^u is opcode=0x78; opcode70hb3=0 ... & u { mul(AL, u:2); }
-:DIV^u is opcode=0x78; opcode70hb3=1 ... & u { div(AL, u:2); }
-:MUL^uw is opcode=0x78; opcode70hb3=0 ... & uw { mulw(A, uw:2); }
-:DIV^uw is opcode=0x78; opcode70hb3=1 ... & uw { divw(A, uw:2); }
+# v0.2.7: Table C-13 ea-form mul/div, selected by opcode70h3 (bits5-7):
+#   0=MULU 1=MULUW 2=MUL 3=MULW 4=DIVU 5=DIVUW 6=DIV 7=DIVW
+# Operands read the ea VALUE (old code exported &ea = address); DIV* write remainder back to ea.
+# signed (sext): MUL/MULW/DIV/DIVW ; unsigned (zext): MULU/MULUW/DIVU/DIVUW.
+:MULU A, ear is opcode=0x78; opcode70h3=0 ... & ear & A { AL = zext(AL:1) * zext(ear); }
+:MULUW A, earw is opcode=0x78; opcode70h3=1 ... & earw & A { A = zext(AL) * zext(earw); }
+:MUL A, ear is opcode=0x78; opcode70h3=2 ... & ear & A { AL = sext(AL:1) * sext(ear); }
+:MULW A, earw is opcode=0x78; opcode70h3=3 ... & earw & A { A = sext(AL) * sext(earw); }
+:DIVU A, ear is opcode=0x78; opcode70h3=4 ... & ear & A {
+  local num:2 = AL; local den:2 = zext(ear);
+  local q:2 = num / den; local r:2 = num % den;
+  AL = (AL & 0xff00) | (q & 0x00ff);
+  ear = r:1;
+}
+:DIVUW A, earw is opcode=0x78; opcode70h3=5 ... & earw & A {
+  local num:4 = A; local den:4 = zext(earw);
+  local q:4 = num / den; local r:4 = num % den;
+  AL = q:2;
+  earw = r:2;
+}
+:DIV A, ear is opcode=0x78; opcode70h3=6 ... & ear & A {
+  local num:2 = AL; local den:2 = sext(ear);
+  local q:2 = num s/ den; local r:2 = num s% den;
+  AL = (AL & 0xff00) | (q & 0x00ff);
+  ear = r:1;
+}
+:DIVW A, earw is opcode=0x78; opcode70h3=7 ... & earw & A {
+  local num:4 = A; local den:4 = sext(earw);
+  local q:4 = num s/ den; local r:4 = num s% den;
+  AL = q:2;
+  earw = r:2;
+}
 :MOVEA reg7b, earw is opcode=0x79; reg7b ... & earw {
   reg7b = earw;
   zset(reg7b);
@@ -1356,7 +1402,7 @@ uw: "W" A, earw is A & opcode70h2=3 ... & earw { export earw; }
   reg7r = ear;
   ear = tmp;
 }
-:XCH reg7b, earw is opcode=0x7F; reg7b ... & earw {
+:XCHW reg7b, earw is opcode=0x7F; reg7b ... & earw { # v0.2.6: Table C-20 = XCHW (word), not XCH
   local tmp:2 = reg7b;
   reg7b = earw;
   earw = tmp;
@@ -1394,27 +1440,31 @@ uw: "W" A, earw is A & opcode70h2=3 ... & earw { export earw; }
   reg1rw = imm16:2;
 }
 :MOVX A, reg1r is opcode1c1=0xB & opcode1c2=0 & reg1r & A {
-  A = sext(reg1r);
+  AH = AL;
+  AL = sext(reg1r);
   zset(A);
   nset(A);
 }
 :MOVW A, @defbankr1:reg1rw+d8 is opcode1c1=0xB & opcode1c2=1 & A & reg1rw & defbankr1; d8 {
   build defbankr1;
-  local tmp:3 = 0x10000:3 * zext(defbankr1) | (zext(reg1rw) + d8);
+  local tmp:3 = segment(defbankr1, reg1rw + sext(d8:1));
   AH=AL;
   AL=*:2 tmp;
   zset(AL);
   nset(AL);
 }
-:MOVX A, @reg1rw+d8 is opcode1c1=0xC & opcode1c2=0 & A & reg1rw; d8 {
-  local tmp:3 = zext(reg1rw) + d8;
-  A = sext(*:4 tmp);
+:MOVX A, @defbankr1:reg1rw+d8 is opcode1c1=0xC & opcode1c2=0 & A & reg1rw & defbankr1; d8 {
+  build defbankr1;
+  local tmp:3 = segment(defbankr1, reg1rw + sext(d8:1));
+  AH = AL;
+  AL = sext(*:1 tmp);
   zset(A);
   nset(A);
 }
-:MOVW @reg1rw+d8, A is opcode1c1=0xC & opcode1c2=1 & A & reg1rw; d8 {
-  local tmp:3 = zext(reg1rw) + d8;
-  *:2 tmp = sext(AL);
+:MOVW @defbankr1:reg1rw+d8, A is opcode1c1=0xC & opcode1c2=1 & A & reg1rw & defbankr1; d8 {
+  build defbankr1;
+  local tmp:3 = segment(defbankr1, reg1rw + sext(d8:1));
+  *:2 tmp = AL;
   zset(AL);
   nset(AL);
 }
